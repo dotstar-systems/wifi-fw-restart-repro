@@ -1,31 +1,85 @@
 #!/usr/bin/env python3
-# Summarise one or more scenario directories.
-import csv, json, os, sys
-for d in sys.argv[1:]:
-    rows = list(csv.DictReader(open(os.path.join(d, "rx.csv"))))
-    sent = int(open(os.path.join(d, "tx.count")).read().split()[0])
-    tr = float(open(os.path.join(d, "reset.t")).read())
-    rs = json.load(open(os.path.join(d, "reset.json")))
-    td = None
-    if os.path.exists(os.path.join(d, "disconnect.t")):
-        td = float(open(os.path.join(d, "disconnect.t")).read())
-    got = {int(r["seq"]): (float(r["t_sent"]), float(r["t_rx"])) for r in rows}
-    after = sorted((ts, n) for n, (ts, _) in got.items() if ts >= tr)
-    sent_after = [n for n in range(sent)]
-    # first datagram sent after the reset that arrived
-    lost_after = [n for n in range(sent) if n not in got]
-    first_ok = after[0] if after else None
-    tx_rate = None
-    outage = (first_ok[0] - tr) if first_ok else None
-    keys = open(os.path.join(d, "ap_keys.txt")).read().strip().replace("\n", "; ")
-    link = open(os.path.join(d, "link_after_reset.txt")).read().splitlines()
-    print(f"== {os.path.basename(d)}")
-    print(f"  reset at TID0 SN {rs['sn_at_reset'].get('0')}, PN {rs['pn_at_reset']}")
-    print(f"  sent {sent}, received {len(got)}, lost {len(lost_after)}")
-    if lost_after:
-        print(f"  lost seq range {lost_after[0]}..{lost_after[-1]}")
-    print(f"  uplink outage after reset: "
-          f"{'never recovered' if outage is None else f'{outage*1000:.0f} ms'}"
-          + (f" (disconnect issued {(td-tr)*1000:.0f} ms after reset)" if td else ""))
-    print(f"  STA 'iw link' 1 s after reset: {link[0] if link else '?'}")
-    print(f"  AP keys: {keys}")
+# SPDX-License-Identifier: MIT
+"""Summarise scenario.sh run directories.
+
+Usage: analyze.py [--csv] <rundir>...
+"""
+import csv
+import json
+import os
+import re
+import sys
+
+
+def load(d, name):
+    p = os.path.join(d, name)
+    return open(p).read() if os.path.exists(p) else None
+
+
+def summarise(d):
+    reset = json.loads(load(d, "reset.json"))["armed"]
+    params = dict(l.split("=", 1) for l in (load(d, "params") or "").split())
+    out = {"run": os.path.basename(d.rstrip("/")),
+           "mode": reset["mode"],
+           "sn_at_reset": reset["sn_at_reset"].get("0"),
+           "pn_at_reset": reset["pn_at_reset"],
+           "addba_token": params.get("ADDBA_TOKEN", ""),
+           "disconnect_s": params.get("DISCONNECT", ""),
+           "ht": "no" if params.get("NOHT") else "yes"}
+    t_reset = reset["t"]
+    if load(d, "rx.csv") is not None:
+        rows = list(csv.DictReader(open(os.path.join(d, "rx.csv"))))
+        sent = int(load(d, "tx.count").split()[0])
+        got = {int(r["seq"]): float(r["t_sent"]) for r in rows}
+        after = sorted(ts for ts in got.values() if ts >= t_reset)
+        out.update(traffic="udp", sent=sent, lost=sent - len(got),
+                   outage_ms=round((after[0] - t_reset) * 1000)
+                   if after else "never")
+    else:
+        txt = load(d, "iperf_client.txt") or ""
+        iv = re.findall(r"(\d+\.\d+)-(\d+\.\d+) sec\s+([\d.]+) (\w?Bytes)", txt)
+        zero_after = [float(a) for a, b, n, u in iv
+                      if float(n) == 0 and float(b) - float(a) <= 1.01]
+        out.update(traffic="tcp",
+                   zero_intervals=len(zero_after),
+                   first_zero_s=min(zero_after) if zero_after else "")
+        fin = json.loads(load(d, "final.json"))
+        out["frames_tid0_after_reset"] = \
+            (fin["last_sn"].get("0", 0) - out["sn_at_reset"]) & 0xFFF
+    # hwsim answers -EINVAL for every frame it discards (off-channel,
+    # idle radio), which is normal during scanning; none should happen
+    # while traffic is measured
+    out["nl_errors_after_reset"] = \
+        json.loads(load(d, "final.json"))["nl_errors"] - \
+        json.loads(load(d, "reset.json"))["nl_errors"]
+    keys = load(d, "ap_keys.txt") or ""
+    out["ap_replays"] = sum(int(x) for x in re.findall(r"replays=(\d+)", keys))
+    link = (load(d, "link_after_reset.txt") or "").splitlines()
+    out["sta_link"] = "connected" if link and link[0].startswith("Connected") \
+        else "not connected"
+    agg = load(d, "ap_agg_after_reset.txt") or ""
+    m = re.search(r"^00\s+(\d)\s+(0x\w+)\s+(0x\w+)", agg, re.M)
+    out["ap_ba_tid0"] = f"rx={m.group(1)} token={m.group(2)} ssn={m.group(3)}" \
+        if m else ""
+    return out
+
+
+def main():
+    args = sys.argv[1:]
+    as_csv = "--csv" in args
+    dirs = [a for a in args if a != "--csv"]
+    res = [summarise(d) for d in dirs]
+    if as_csv:
+        keys = []
+        for r in res:
+            keys += [k for k in r if k not in keys]
+        w = csv.DictWriter(sys.stdout, keys)
+        w.writeheader()
+        w.writerows(res)
+    else:
+        for r in res:
+            print(json.dumps(r))
+
+
+if __name__ == "__main__":
+    main()

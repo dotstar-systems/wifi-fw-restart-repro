@@ -2,7 +2,7 @@
 Client connecting to 10.77.0.1, TCP port 5001
 TCP window size: 16.0 KByte (default)
 ------------------------------------------------------------
-[  1] local 10.77.0.2 port 49992 connected with 10.77.0.1 port 5001 (icwnd/mss/irtt=14/1448/12294)
+[  1] local 10.77.0.2 port 55234 connected with 10.77.0.1 port 5001 (icwnd/mss/irtt=14/1448/10964)
 [ ID] Interval       Transfer     Bandwidth
 [  1] 0.0000-1.0000 sec   128 KBytes  1.05 Mbits/sec
 [  1] 1.0000-2.0000 sec   128 KBytes  1.05 Mbits/sec
@@ -20,8 +20,8 @@ TCP window size: 16.0 KByte (default)
 [  1] 13.0000-14.0000 sec   128 KBytes  1.05 Mbits/sec
 [  1] 14.0000-15.0000 sec   128 KBytes  1.05 Mbits/sec
 [  1] 15.0000-16.0000 sec   128 KBytes  1.05 Mbits/sec
-[  1] 16.0000-17.0000 sec   128 KBytes  1.05 Mbits/sec
-[  1] 17.0000-18.0000 sec  13.5 KBytes   111 Kbits/sec
+[  1] 16.0000-17.0000 sec  88.4 KBytes   725 Kbits/sec
+[  1] 17.0000-18.0000 sec  0.000 Bytes  0.000 bits/sec
 [  1] 18.0000-19.0000 sec  0.000 Bytes  0.000 bits/sec
 [  1] 19.0000-20.0000 sec  0.000 Bytes  0.000 bits/sec
 [  1] 20.0000-21.0000 sec  0.000 Bytes  0.000 bits/sec
@@ -64,4 +64,4 @@ TCP window size: 16.0 KByte (default)
 [  1] 57.0000-58.0000 sec  0.000 Bytes  0.000 bits/sec
 [  1] 58.0000-59.0000 sec  0.000 Bytes  0.000 bits/sec
 [  1] 59.0000-60.0000 sec  0.000 Bytes  0.000 bits/sec
-[  1] 0.0000-64.8915 sec  2.26 MBytes   292 Kbits/sec
+[  1] 0.0000-69.9274 sec  2.21 MBytes   265 Kbits/sec

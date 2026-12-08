@@ -1,10 +1,18 @@
 #!/bin/bash
-OUT=${1:-/tmp/seqreset}
-for f in hostapd wpas medium; do [ -f "$OUT/$f.pid" ] && kill "$(cat "$OUT/$f.pid")" 2>/dev/null; done
-pkill -f "hostapd .*$(dirname "$OUT")/.*/hostapd.conf" 2>/dev/null
-pkill -f "wpa_supplicant .*$(dirname "$OUT")/.*/wpas.conf" 2>/dev/null
-pkill -f "medium.py --sta" 2>/dev/null
-ip netns del sta 2>/dev/null
+# SPDX-License-Identifier: MIT
+# Undo what setup.sh recorded in <outdir>/state, and nothing else.
+# Usage: sudo ./teardown.sh <outdir>
+OUT=${1:?usage: teardown.sh <outdir>}
+[ -f "$OUT/state" ] || exit 0
+# shellcheck disable=SC1091
+. "$OUT/state"
+[ -n "${WPAS:-}" ] && kill "$WPAS" 2>/dev/null
+[ -n "${HOSTAPD:-}" ] && kill "$HOSTAPD" 2>/dev/null
+[ -n "${MEDIUM:-}" ] && kill "$MEDIUM" 2>/dev/null
+# a hostapd that never enabled may still be around under this config
+pkill -f "hostapd .*$OUT/hostapd.conf" 2>/dev/null
+[ -n "${NETNS:-}" ] && ip netns del fwrr-sta 2>/dev/null
 sleep 0.3
-modprobe -r mac80211_hwsim 2>/dev/null
+[ -n "${HWSIM:-}" ] && modprobe -r mac80211_hwsim 2>/dev/null
+rm -f "$OUT/state"
 true

@@ -1,0 +1,11 @@
+Connected to 02:00:00:00:00:00 (on wlan1)
+	SSID: fwrr
+	freq: 2412.0
+	RX: 9957 bytes (100 packets)
+	TX: 245519 bytes (1782 packets)
+	signal: -40 dBm
+	rx bitrate: 2.0 MBit/s
+	tx bitrate: 54.0 MBit/s
+	bss flags: short-slot-time
+	dtim period: 2
+	beacon int: 100

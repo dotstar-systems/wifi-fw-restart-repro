@@ -1,0 +1,10 @@
+run,mode,sn_at_reset,pn_at_reset,addba_token,disconnect_s,ht,traffic,sent,lost,outage_ms,nl_errors_after_reset,ap_replays,sta_link,ap_ba_tid0,zero_intervals,first_zero_s,frames_tid0_after_reset
+A_sn_ba,sn,1500,1501,,,yes,udp,6000,1500,3002,0,0,connected,rx=1 token=0x01 ssn=0x000,,,
+B_sn_ba_high,sn,3000,3001,,,yes,udp,6000,0,2,0,0,connected,rx=1 token=0x01 ssn=0x000,,,
+C_sn_noba,sn,1500,1501,,,no,udp,6000,0,2,0,0,connected,rx=0 token=0x00 ssn=0x000,,,
+D_pn,pn,1500,1501,,,yes,udp,6000,1500,3002,0,1501,connected,rx=1 token=0x01 ssn=0x000,,,
+E_both_reconn,both,1500,1501,,1,yes,udp,6000,838,1679,101,0,connected,rx=1 token=0x01 ssn=0x001,,,
+F_tcp_sn,sn,1500,1501,,,yes,tcp,,,,0,0,connected,rx=1 token=0x01 ssn=0x001,43,17.0,47
+G_sn_addba_old,sn,1500,1501,1,,yes,udp,6000,1499,3000,0,0,connected,rx=1 token=0x01 ssn=0x001,,,
+H_sn_addba_new,sn,1500,1501,2,,yes,udp,6000,131,264,0,0,connected,rx=1 token=0x02 ssn=0x083,,,
+I_pn_addba_new,pn,1500,1501,2,,yes,udp,6000,1500,3002,0,1501,connected,rx=1 token=0x02 ssn=0x67b,,,

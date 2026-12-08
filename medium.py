@@ -5,34 +5,50 @@ Fault-injecting wireless medium for mac80211_hwsim.
 
 A minimal wmediumd: registers with the MAC80211_HWSIM generic netlink
 family, receives every frame the hwsim radios transmit, delivers each one
-to the other radios and reports a TX status (ACKed) back.
+to the other radios and reports a TX status (ACKed, first rate, one
+attempt) back to the sender.
 
 On command it emulates what a Wi-Fi firmware restart does to the frames a
 station puts on the air when the firmware, not the host, owns the
 counters:
 
-  reset_sn   the 802.11 sequence number of the station's data frames
-             restarts from 0 (per TID), as described in ath10k commit
-             2c3fc50591ff.
-  reset_pn   the CCMP packet number of the station's data frames restarts
-             from 1.
-  reset_both both of the above.
-  clear      stop rewriting (also happens automatically when the station
-             sends an Authentication or (Re)Association Request, i.e. on
-             reconnect, which is what hw_restart_disconnect forces).
+  sn     the 802.11 sequence number of the station's data frames restarts
+         from 0 on every TID (ath10k commit 2c3fc50591ff).
+  pn     the CCMP packet number of the station's data frames restarts
+         from 1.
+  both   both of the above.
 
-Only frames from the station (--sta, the hwsim radio's perm address) to
-the AP are rewritten. Rewriting the SN does not break the CCMP MIC: the
-AAD masks the sequence number (IEEE 802.11-2020 12.5.3.3.3). Rewriting the
-PN does break the MIC, but the receiver checks the PN for replay before it
-verifies the MIC (net/mac80211/wpa.c, ccmp_decrypt), so a lowered PN is
-dropped as a replay exactly as a genuinely restarted counter would be.
+The fault is cleared when the station sends an Authentication or
+(Re)Association Request, i.e. reconnects, which is what
+hw_restart_disconnect forces.
 
-Control: UDP datagrams to 127.0.0.1:<--ctl-port>; the reply is a JSON
-status line.
+It can also inject an ADDBA Request from the station, as a restarted
+firmware that renegotiates block-ack would send.
+
+Only frames from the station (--sta, the hwsim radio's perm address) are
+rewritten. Rewriting the SN does not break the CCMP MIC: the AAD masks the
+sequence number (IEEE 802.11-2020 12.5.3.3.3). Rewriting the PN does
+break the MIC, but mac80211 checks the PN for replay before it verifies
+the MIC (net/mac80211/wpa.c, ccmp_decrypt()), so a lowered PN is dropped
+as a replay exactly as a genuinely restarted counter would be. Once the
+emulated PN would climb past the receiver's last PN, the original
+(higher, MIC-valid) PN is passed instead, because from that point a real
+restarted counter would be accepted.
+
+Control: one-line UDP datagrams to 127.0.0.1:<--ctl-port>, answered
+with a JSON status line.
+
+  status                      report state
+  arm <mode> <tid> <sn>       restart the counters right after the
+                              station sends SN <sn> on TID <tid>
+  reset <mode>                restart the counters now
+  addba <token>               inject an ADDBA Request for TID 0, SSN =
+                              the next on-air SN, dialog token <token>
+  clear                       stop rewriting
 """
 import argparse
 import json
+import select
 import socket
 import struct
 import sys
@@ -63,11 +79,12 @@ A_FREQ = 19
 TX_CTL_NO_ACK = 1 << 1
 TX_STAT_ACK = 1 << 2
 
+MODES = ("sn", "pn", "both")
+
 
 def nla(t, payload):
     hdr = struct.pack("HH", 4 + len(payload), t)
-    pad = (-len(payload)) % 4
-    return hdr + payload + b"\0" * pad
+    return hdr + payload + b"\0" * ((-len(payload)) % 4)
 
 
 def parse_attrs(buf):
@@ -102,7 +119,7 @@ class Genl:
         msgs = []
         off = 0
         while off + 16 <= len(data):
-            ln, typ, flags, seq, pid = struct.unpack_from("IHHII", data, off)
+            ln, typ = struct.unpack_from("IH", data, off)
             if ln < 16:
                 break
             msgs.append((typ, data[off + 16:off + ln]))
@@ -131,24 +148,26 @@ def hexmac(b):
 
 class Fault:
     def __init__(self):
-        self.mode = None          # None | "sn" | "pn" | "both"
+        self.mode = None          # None or one of MODES
         self.sn_off = {}          # tid -> offset
-        self.pn_off = None
-        self.last_sn = {}         # tid -> last SN seen from STA (pre-rewrite)
+        self.pn_off = 0
+        self.last_sn = {}         # tid -> last SN from the STA (pre-rewrite)
+        self.last_air_sn = {}     # tid -> last SN put on the air
         self.last_pn = 0
         self.rewritten = 0
-        self.armed_at = None
+        self.pending = None       # (mode, tid, sn) for "arm"
+        self.armed = None         # what the last reset saw
         self.cleared_by = None
 
-    def arm(self, mode):
+    def reset(self, mode):
+        """Restart the counters: next frame on each TID has SN 0, PN 1."""
         self.mode = mode
-        self.armed_at = time.time()
         self.cleared_by = None
-        # next frame on each TID carries SN 0; next PN is 1
         self.sn_off = {t: (sn + 1) & 0xFFF for t, sn in self.last_sn.items()}
         self.pn_off = self.last_pn
-        return {"armed": mode, "sn_at_reset": dict(self.last_sn),
-                "pn_at_reset": self.last_pn}
+        self.armed = {"mode": mode, "t": time.time(),
+                      "sn_at_reset": dict(self.last_sn),
+                      "pn_at_reset": self.last_pn}
 
     def clear(self, why):
         if self.mode:
@@ -172,24 +191,33 @@ def hdr_info(f):
     return ftype, sub, fc, hl
 
 
+def put_pn(f, hl, pn):
+    f[hl + 0] = pn & 0xFF
+    f[hl + 1] = (pn >> 8) & 0xFF
+    for i, sh in ((4, 16), (5, 24), (6, 32), (7, 40)):
+        f[hl + i] = (pn >> sh) & 0xFF
+
+
 def rewrite(f, fault, sta_addr, log):
-    ftype, sub, fc, hl = hdr_info(f)
-    if f[10:16] != sta_addr:
+    if len(f) < 24 or f[10:16] != sta_addr:
         return f
+    ftype, sub, fc, hl = hdr_info(f)
     if ftype == 0 and sub in (0, 2, 11):   # assoc req, reassoc req, auth
         fault.clear({0: "assoc", 2: "reassoc", 11: "auth"}[sub])
         return f
-    if ftype != 2 or (sub & 0x4):          # data frames only, skip null
+    if ftype != 2 or (sub & 0x4) or len(f) < hl:   # data with payload only
         return f
     qos = bool(sub & 0x8)
-    tid = (f[hl - 2] & 0xF) if qos else "nq"
-    if fc & 0x8000 and qos:
+    if not qos:
+        tid = "nq"
+    elif fc & 0x8000:
         tid = f[hl - 6] & 0xF
+    else:
+        tid = f[hl - 2] & 0xF
     seq = f[22] | (f[23] << 8)
     sn = seq >> 4
-    protected = bool(fc & 0x4000)
     pn = None
-    if protected and len(f) >= hl + 8:
+    if fc & 0x4000 and len(f) >= hl + 8:
         p = f[hl:hl + 8]
         pn = p[0] | (p[1] << 8) | (p[4] << 16) | (p[5] << 24) | \
             (p[6] << 32) | (p[7] << 40)
@@ -207,35 +235,64 @@ def rewrite(f, fault, sta_addr, log):
             f[23] = seq >> 8
         if fault.mode in ("pn", "both") and pn is not None \
                 and pn - fault.pn_off <= fault.pn_off:
-            # A restarted counter would climb back past the receiver's
-            # last PN after pn_off frames; from then on the real firmware
-            # would be accepted again. We cannot re-encrypt, so past that
-            # point pass the original (higher, MIC-valid) PN instead.
             out_pn = max(1, pn - fault.pn_off)
-            f[hl + 0] = out_pn & 0xFF
-            f[hl + 1] = (out_pn >> 8) & 0xFF
-            f[hl + 4] = (out_pn >> 16) & 0xFF
-            f[hl + 5] = (out_pn >> 24) & 0xFF
-            f[hl + 6] = (out_pn >> 32) & 0xFF
-            f[hl + 7] = (out_pn >> 40) & 0xFF
+            put_pn(f, hl, out_pn)
         fault.rewritten += 1
         f = bytes(f)
+    fault.last_air_sn[tid] = out_sn
     if log:
         log.write(f"{time.time():.6f},{tid},{sn},{out_sn},"
                   f"{'' if pn is None else pn},"
                   f"{'' if out_pn is None else out_pn},"
                   f"{fault.mode or ''}\n")
+    # "arm": this frame went out unchanged; restart from the next one
+    if fault.pending and fault.pending[1] == tid and fault.pending[2] == sn:
+        fault.reset(fault.pending[0])
+        fault.pending = None
     return f
+
+
+def addba_req(sta, ap, tid, token, ssn, buf=64):
+    """ADDBA Request (IEEE 802.11-2020 9.6.4.2) from sta to ap."""
+    hdr = struct.pack("<HH", 0x00D0, 0) + ap + sta + ap + struct.pack("<H", 0)
+    params = 0x2 | (tid << 2) | (buf << 6)        # immediate block-ack
+    body = struct.pack("<BBBHHH", 3, 0, token, params, 0, ssn << 4)
+    return hdr + body
+
+
+def control(cmd, fault, inject_addba):
+    w = cmd.split()
+    rep = {}
+    try:
+        if w[0] == "arm" and len(w) == 4 and w[1] in MODES:
+            fault.pending = (w[1], int(w[2]), int(w[3]) & 0xFFF)
+            fault.armed = None
+        elif w[0] == "reset" and len(w) == 2 and w[1] in MODES:
+            fault.reset(w[1])
+        elif w[0] == "addba" and len(w) == 2:
+            rep["addba"] = inject_addba(int(w[1]) & 0xFF)
+        elif w[0] == "clear":
+            fault.clear("ctl")
+            fault.pending = None
+        elif w[0] != "status":
+            rep["error"] = f"unknown command: {cmd}"
+    except (ValueError, IndexError):
+        rep["error"] = f"bad command: {cmd}"
+    rep.update({"mode": fault.mode, "pending": fault.pending,
+                "armed": fault.armed, "last_sn": fault.last_sn,
+                "last_pn": fault.last_pn, "rewritten": fault.rewritten,
+                "cleared_by": fault.cleared_by})
+    return rep
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sta", required=True,
                     help="perm MAC of the station's hwsim radio")
-    ap.add_argument("--radios", required=True, nargs="+",
-                    help="perm MACs of all hwsim radios")
+    ap.add_argument("--ap", required=True,
+                    help="perm MAC of the AP's hwsim radio")
     ap.add_argument("--ctl-port", type=int, default=7788)
-    ap.add_argument("--log", help="CSV of every STA data frame")
+    ap.add_argument("--log", help="CSV of every station data frame")
     args = ap.parse_args()
 
     # hwsim identifies radios on netlink by addresses[1] = perm | 0x40
@@ -244,9 +301,9 @@ def main():
         b[0] |= 0x40
         return bytes(b)
 
-    radios = [hw(m) for m in args.radios]
-    sta_hw = hw(args.sta)
-    sta_addr = mac(args.sta)
+    sta_addr, ap_addr = mac(args.sta), mac(args.ap)
+    sta_hw, ap_hw = hw(args.sta), hw(args.ap)
+    radios = [ap_hw, sta_hw]
 
     g = Genl()
     fam = g.family("MAC80211_HWSIM")
@@ -261,32 +318,40 @@ def main():
         log.write("t,tid,sn_orig,sn_air,pn_orig,pn_air,fault\n")
 
     fault = Fault()
-    import select
-    print(f"medium up: family {fam}, radios {[hexmac(r) for r in radios]}",
+    nl_errors = 0
+
+    def inject_addba(token):
+        ssn = (fault.last_air_sn.get(0, 0) + 1) & 0xFFF
+        g.send(fam, HWSIM_CMD_FRAME,
+               [nla(A_RECEIVER, ap_hw),
+                nla(A_FRAME, addba_req(sta_addr, ap_addr, 0, token, ssn)),
+                nla(A_RX_RATE, struct.pack("I", 1)),
+                nla(A_SIGNAL, struct.pack("i", -40))])
+        return {"token": token, "ssn": ssn, "t": time.time()}
+
+    print(f"medium up: family {fam}, AP {args.ap}, STA {args.sta}",
           flush=True)
     while True:
         r, _, _ = select.select([g.s, ctl], [], [])
         if ctl in r:
             data, peer = ctl.recvfrom(256)
-            cmd = data.decode().strip()
-            rep: dict = {}
-            if cmd in ("reset_sn", "reset_pn", "reset_both"):
-                rep = fault.arm(cmd.split("_")[1])
-            elif cmd == "clear":
-                fault.clear("ctl")
-                rep = {"cleared": True}
-            rep.update({"mode": fault.mode, "last_sn": fault.last_sn,
-                        "last_pn": fault.last_pn,
-                        "rewritten": fault.rewritten,
-                        "cleared_by": fault.cleared_by})
+            rep = control(data.decode(errors="replace").strip() or "status",
+                          fault, inject_addba)
+            rep["nl_errors"] = nl_errors
             ctl.sendto((json.dumps(rep) + "\n").encode(), peer)
         if g.s not in r:
             continue
         for typ, payload in g.recv():
-            if typ != fam:
+            if typ == NLMSG_ERROR:
+                err = struct.unpack_from("i", payload)[0]
+                # hwsim answers -EINVAL for every frame it discards:
+                # off-channel (e.g. probes while the STA scans) or idle
+                if err:
+                    nl_errors += 1
+                    if nl_errors <= 10:
+                        print(f"netlink error {err}", flush=True)
                 continue
-            cmd = payload[0]
-            if cmd != HWSIM_CMD_FRAME:
+            if typ != fam or payload[0] != HWSIM_CMD_FRAME:
                 continue
             a = parse_attrs(payload[4:])
             tx = a.get(A_TRANSMITTER)
@@ -294,7 +359,6 @@ def main():
             if tx is None or frame is None:
                 continue
             flags = struct.unpack("I", a[A_FLAGS][:4])[0]
-            cookie = a[A_COOKIE]
             freq = a.get(A_FREQ)
             if tx == sta_hw:
                 frame = rewrite(frame, fault, sta_addr, log)
@@ -307,11 +371,11 @@ def main():
                 if freq is not None:
                     attrs.append(nla(A_FREQ, freq))
                 g.send(fam, HWSIM_CMD_FRAME, attrs)
+            # report: ACKed (unless no-ack) at the first rate, one attempt
             txinfo = bytearray(a.get(A_TX_INFO, b"\xff\x00" * 4))
-            # one attempt at the first rate, the rest unused
             if len(txinfo) >= 2:
                 txinfo[1] = 1
-                for i in range(2, len(txinfo), 2):
+                for i in range(2, len(txinfo) - 1, 2):
                     txinfo[i] = 0xFF
                     txinfo[i + 1] = 0
             st = flags if flags & TX_CTL_NO_ACK else flags | TX_STAT_ACK
@@ -320,7 +384,7 @@ def main():
                     nla(A_FLAGS, struct.pack("I", st)),
                     nla(A_SIGNAL, struct.pack("i", -40)),
                     nla(A_TX_INFO, bytes(txinfo)),
-                    nla(A_COOKIE, cookie)])
+                    nla(A_COOKIE, a[A_COOKIE])])
 
 
 if __name__ == "__main__":

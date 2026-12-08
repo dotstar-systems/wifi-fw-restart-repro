@@ -1,0 +1,1 @@
+{"addba": {"token": 2, "ssn": 131, "t": 1796742723.9467568}, "mode": "sn", "pending": null, "armed": {"mode": "sn", "t": 1796742723.6837828, "sn_at_reset": {"7": 1, "0": 1500}, "pn_at_reset": 1501}, "last_sn": {"7": 1, "0": 1631}, "last_pn": 1632, "rewritten": 131, "cleared_by": null, "nl_errors": 97}

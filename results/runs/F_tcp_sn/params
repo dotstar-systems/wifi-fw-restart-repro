@@ -1,0 +1,5 @@
+SECS=60
+TRAFFIC=tcp
+NAME=F_tcp_sn
+MODE=sn
+AT=1500
